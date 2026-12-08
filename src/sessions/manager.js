@@ -4,7 +4,10 @@ import {
     makeWASocket,
     fetchLatestBaileysVersion,
     makeCacheableSignalKeyStore,
-    Browsers
+    Browsers,
+    isJidGroup,
+    isJidBroadcast,
+    isJidNewsletter
 } from '@whiskeysockets/baileys';
 import fs from 'fs';
 import path from 'path';
@@ -172,6 +175,11 @@ class SessionManager {
                 generateHighQualityLinkPreview: false,
                 msgRetryCounterCache,
                 userDevicesCache,
+                // A API só envia para contatos individuais. Mensagens de grupo/status/canal
+                // não são usadas e, quando falham ao descriptografar (participantes @lid),
+                // disparam um retry no Baileys que termina em "bad-request" não tratado.
+                shouldIgnoreJid: (jid) =>
+                    isJidGroup(jid) || isJidBroadcast(jid) || isJidNewsletter(jid),
                 getMessage: async (key) => {
                     const stored = msgStore.get(key.id);
                     if (stored?.message) {
