@@ -7,173 +7,155 @@ class WhatsAppService {
     constructor() {
         this.lastMessageTime = new Map();
         this.MIN_DELAY_MS = 1000; // Delay mínimo entre mensagens
+        this.jidCache = new Map();
+        this.JID_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+        this.JID_CACHE_MAX = 5000;
+        this.QUERY_TIMEOUT_MS = 20_000;
+        this.SEND_TIMEOUT_MS = 45_000;
+        this.MEDIA_TIMEOUT_MS = 120_000;
+    }
+
+    /**
+     * Valida o canal, resolve o JID real do destinatário e devolve o socket.
+     * O JID vem do próprio WhatsApp (onWhatsApp), o que resolve o 9º dígito.
+     */
+    async prepareSend(channelId, to) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
+            throw new Error('CHANNEL_NOT_CONNECTED');
+        }
+
+        const socket = sessionManager.getSocket(channelId);
+        if (!socket?.user || !sessionManager.isSocketOpen(channelId)) {
+            sessionManager.forceReconnect(channelId, 'socket indisponível no momento do envio');
+            throw new Error('CHANNEL_NOT_CONNECTED');
+        }
+
+        await this.applyMessageDelay(channelId);
+
+        const jid = await this.resolveJid(channelId, socket, to);
+        return { socket, jid };
+    }
+
+    async resolveJid(channelId, socket, to) {
+        const formattedNumber = this.formatWhatsAppNumber(to);
+        const cacheKey = `${channelId}:${formattedNumber}`;
+
+        const cached = this.jidCache.get(cacheKey);
+        if (cached && cached.expires > Date.now()) {
+            return cached.jid;
+        }
+
+        const results = await this.withTimeout(
+            socket.onWhatsApp(formattedNumber), this.QUERY_TIMEOUT_MS, 'QUERY_TIMEOUT'
+        );
+        const found = results?.[0];
+        if (!found?.exists || !found.jid) {
+            throw new Error('INVALID_WHATSAPP_NUMBER');
+        }
+
+        if (this.jidCache.size >= this.JID_CACHE_MAX) {
+            this.jidCache.delete(this.jidCache.keys().next().value);
+        }
+        this.jidCache.set(cacheKey, { jid: found.jid, expires: Date.now() + this.JID_CACHE_TTL_MS });
+        logger.info(`[${channelId}] JID confirmado: ${to} -> ${found.jid}`);
+        return found.jid;
+    }
+
+    async dispatch(channelId, socket, jid, content, timeoutMs = this.SEND_TIMEOUT_MS) {
+        const result = await this.withTimeout(socket.sendMessage(jid, content), timeoutMs, 'SEND_TIMEOUT');
+        if (!result?.key?.id) {
+            throw new Error('SEND_FAILED');
+        }
+        sessionManager.storeMessage(channelId, result);
+        this.lastMessageTime.set(channelId, Date.now());
+        return result;
+    }
+
+    withTimeout(promise, ms, code) {
+        let timer;
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(code)), ms);
+        });
+        return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+    }
+
+    /** Normaliza erros de envio e dispara reconexão quando a conexão caiu. */
+    handleSendError(channelId, label, error) {
+        const message = error?.message || '';
+        logger.error(`Erro ao enviar ${label} (${channelId}): ${message}`);
+
+        const connectionLost = message.includes('Connection Closed')
+            || message.includes('Connection Terminated')
+            || message.includes('not-authorized')
+            || message.includes('Stream Errored');
+        const timedOut = message === 'SEND_TIMEOUT' || message === 'QUERY_TIMEOUT' || message.includes('Timed Out');
+
+        if (connectionLost || (timedOut && !sessionManager.isSocketOpen(channelId))) {
+            sessionManager.forceReconnect(channelId, `falha de envio: ${message}`);
+            return new Error('CHANNEL_NOT_CONNECTED');
+        }
+        return error;
+    }
+
+    buildFileContent(fileBuffer, fileName, mimetype, caption) {
+        const fileExtension = path.extname(fileName).toLowerCase();
+        const mimeType = mimetype || this.getMimeType(fileExtension);
+
+        if (this.isImageType(fileExtension)) {
+            return { image: fileBuffer, caption };
+        }
+        if (this.isVideoType(fileExtension)) {
+            return { video: fileBuffer, caption };
+        }
+        if (this.isAudioType(fileExtension)) {
+            return { audio: fileBuffer, mimetype: mimeType };
+        }
+        return { document: fileBuffer, mimetype: mimeType, fileName, caption };
     }
 
     async sendTextMessage(channelId, to, message) {
         try {
-            if (!sessionManager.isChannelConnected(channelId)) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
+            const { socket, jid } = await this.prepareSend(channelId, to);
+            const result = await this.dispatch(channelId, socket, jid, { text: message });
+            logger.info(`Mensagem enviada para ${to} via canal ${channelId} (${result.key.id})`);
 
-            const socket = sessionManager.getSocket(channelId);
-            if (!socket) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            if (!socket.user) {
-                logger.error(`Socket sem usuário autenticado para canal ${channelId}`);
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            logger.info(`[${channelId}] Usuário conectado: ${socket.user.id}`);
-
-            await this.applyMessageDelay(channelId);
-
-            const formattedNumber = this.formatWhatsAppNumber(to);
-            logger.info(`[${channelId}] Número formatado: ${to} -> ${formattedNumber}`);
-
-            try {
-                const [exists] = await socket.onWhatsApp(formattedNumber);
-                logger.info(`[${channelId}] Verificação onWhatsApp:`, exists);
-
-                if (!exists?.exists) {
-                    throw new Error('INVALID_WHATSAPP_NUMBER');
-                }
-
-                const jid = exists.jid;
-                logger.info(`[${channelId}] JID confirmado: ${jid}`);
-
-                logger.info(`[${channelId}] Enviando mensagem para ${jid}...`);
-                const result = await socket.sendMessage(jid, { text: message });
-                sessionManager.storeMessage(channelId, result);
-
-                logger.info(`[${channelId}] Resultado do envio:`, {
-                    messageId: result?.key?.id,
-                    remoteJid: result?.key?.remoteJid,
-                    status: result?.status
-                });
-
-                this.lastMessageTime.set(channelId, Date.now());
-                logger.info(`Mensagem enviada para ${to} via canal ${channelId}`);
-
-                return {
-                    success: true,
-                    messageId: result.key.id,
-                    to: jid,
-                    message
-                };
-            } catch (verifyError) {
-                logger.error(`[${channelId}] Erro na verificação/envio:`, verifyError.message);
-                throw verifyError;
-            }
+            return {
+                success: true,
+                messageId: result.key.id,
+                to: jid,
+                message
+            };
         } catch (error) {
-            logger.error(`Erro ao enviar mensagem (${channelId}):`, error.message);
-            logger.error(`Stack:`, error.stack);
-
-            if (error.message.includes('not-authorized') || error.message.includes('Connection Closed')) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            throw error;
+            throw this.handleSendError(channelId, 'mensagem', error);
         }
     }
 
     async sendDocument(channelId, to, fileUrl, fileName, caption = '') {
         try {
-            if (!sessionManager.isChannelConnected(channelId)) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            const socket = sessionManager.getSocket(channelId);
-            if (!socket) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            await this.applyMessageDelay(channelId);
-
             const fileBuffer = await this.downloadFile(fileUrl);
-            const formattedNumber = this.formatWhatsAppNumber(to);
-
-            const fileExtension = path.extname(fileName).toLowerCase();
-            const mimeType = this.getMimeType(fileExtension);
-
-            let messageContent;
-
-            if (this.isImageType(fileExtension)) {
-                messageContent = {
-                    image: fileBuffer,
-                    caption: caption
-                };
-            } else if (this.isVideoType(fileExtension)) {
-                messageContent = {
-                    video: fileBuffer,
-                    caption: caption
-                };
-            } else if (this.isAudioType(fileExtension)) {
-                messageContent = {
-                    audio: fileBuffer,
-                    mimetype: mimeType
-                };
-            } else {
-                messageContent = {
-                    document: fileBuffer,
-                    mimetype: mimeType,
-                    fileName: fileName,
-                    caption: caption
-                };
-            }
-
-            const result = await socket.sendMessage(formattedNumber, messageContent);
-            sessionManager.storeMessage(channelId, result);
-
-            this.lastMessageTime.set(channelId, Date.now());
+            const { socket, jid } = await this.prepareSend(channelId, to);
+            const content = this.buildFileContent(fileBuffer, fileName, null, caption);
+            const result = await this.dispatch(channelId, socket, jid, content, this.MEDIA_TIMEOUT_MS);
             logger.info(`Arquivo ${fileName} enviado para ${to} via canal ${channelId}`);
 
             return {
                 success: true,
                 messageId: result.key.id,
-                to: formattedNumber,
+                to: jid,
                 fileName,
                 caption
             };
         } catch (error) {
-            logger.error(`Erro ao enviar documento (${channelId}):`, error.message);
-
-            if (error.message.includes('not-authorized')) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            throw error;
+            throw this.handleSendError(channelId, 'documento', error);
         }
     }
 
     async sendImage(channelId, to, imageUrl, caption = '') {
         try {
-            if (!sessionManager.isChannelConnected(channelId)) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            const socket = sessionManager.getSocket(channelId);
-            if (!socket) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            await this.applyMessageDelay(channelId);
-            const formattedNumber = this.formatWhatsAppNumber(to);
-
-            const [exists] = await socket.onWhatsApp(formattedNumber);
-            if (!exists?.exists) {
-                throw new Error('INVALID_WHATSAPP_NUMBER');
-            }
-            const jid = exists.jid;
-
-            const result = await socket.sendMessage(jid, {
-                image: { url: imageUrl },
-                caption: caption
-            });
-            sessionManager.storeMessage(channelId, result);
-
-            this.lastMessageTime.set(channelId, Date.now());
+            const { socket, jid } = await this.prepareSend(channelId, to);
+            const result = await this.dispatch(
+                channelId, socket, jid, { image: { url: imageUrl }, caption }, this.MEDIA_TIMEOUT_MS
+            );
             logger.info(`Imagem enviada para ${to} via canal ${channelId}`);
 
             return {
@@ -184,40 +166,17 @@ class WhatsAppService {
                 caption
             };
         } catch (error) {
-            logger.error(`Erro ao enviar imagem (${channelId}):`, error.message);
-            throw error;
+            throw this.handleSendError(channelId, 'imagem', error);
         }
     }
 
     async sendImageBase64(channelId, to, base64Data, caption = '') {
         try {
-            if (!sessionManager.isChannelConnected(channelId)) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            const socket = sessionManager.getSocket(channelId);
-            if (!socket) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            await this.applyMessageDelay(channelId);
-            const formattedNumber = this.formatWhatsAppNumber(to);
-
-            const [exists] = await socket.onWhatsApp(formattedNumber);
-            if (!exists?.exists) {
-                throw new Error('INVALID_WHATSAPP_NUMBER');
-            }
-            const jid = exists.jid;
-
             const imageBuffer = this.base64ToBuffer(base64Data);
-
-            const result = await socket.sendMessage(jid, {
-                image: imageBuffer,
-                caption: caption
-            });
-            sessionManager.storeMessage(channelId, result);
-
-            this.lastMessageTime.set(channelId, Date.now());
+            const { socket, jid } = await this.prepareSend(channelId, to);
+            const result = await this.dispatch(
+                channelId, socket, jid, { image: imageBuffer, caption }, this.MEDIA_TIMEOUT_MS
+            );
             logger.info(`Imagem (base64) enviada para ${to} via canal ${channelId}`);
 
             return {
@@ -227,66 +186,16 @@ class WhatsAppService {
                 caption
             };
         } catch (error) {
-            logger.error(`Erro ao enviar imagem base64 (${channelId}):`, error.message);
-            throw error;
+            throw this.handleSendError(channelId, 'imagem base64', error);
         }
     }
 
     async sendDocumentBase64(channelId, to, base64Data, fileName, mimetype, caption = '') {
         try {
-            if (!sessionManager.isChannelConnected(channelId)) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            const socket = sessionManager.getSocket(channelId);
-            if (!socket) {
-                throw new Error('CHANNEL_NOT_CONNECTED');
-            }
-
-            await this.applyMessageDelay(channelId);
-            const formattedNumber = this.formatWhatsAppNumber(to);
-
-            const [exists] = await socket.onWhatsApp(formattedNumber);
-            if (!exists?.exists) {
-                throw new Error('INVALID_WHATSAPP_NUMBER');
-            }
-            const jid = exists.jid;
-
             const fileBuffer = this.base64ToBuffer(base64Data);
-
-            const fileExtension = path.extname(fileName).toLowerCase();
-            const mimeType = mimetype || this.getMimeType(fileExtension);
-
-            let messageContent;
-
-            if (this.isImageType(fileExtension)) {
-                messageContent = {
-                    image: fileBuffer,
-                    caption: caption
-                };
-            } else if (this.isVideoType(fileExtension)) {
-                messageContent = {
-                    video: fileBuffer,
-                    caption: caption
-                };
-            } else if (this.isAudioType(fileExtension)) {
-                messageContent = {
-                    audio: fileBuffer,
-                    mimetype: mimeType
-                };
-            } else {
-                messageContent = {
-                    document: fileBuffer,
-                    mimetype: mimeType,
-                    fileName: fileName,
-                    caption: caption
-                };
-            }
-
-            const result = await socket.sendMessage(jid, messageContent);
-            sessionManager.storeMessage(channelId, result);
-
-            this.lastMessageTime.set(channelId, Date.now());
+            const { socket, jid } = await this.prepareSend(channelId, to);
+            const content = this.buildFileContent(fileBuffer, fileName, mimetype, caption);
+            const result = await this.dispatch(channelId, socket, jid, content, this.MEDIA_TIMEOUT_MS);
             logger.info(`Documento ${fileName} (base64) enviado para ${to} via canal ${channelId}`);
 
             return {
@@ -297,8 +206,7 @@ class WhatsAppService {
                 caption
             };
         } catch (error) {
-            logger.error(`Erro ao enviar documento base64 (${channelId}):`, error.message);
-            throw error;
+            throw this.handleSendError(channelId, 'documento base64', error);
         }
     }
 
@@ -313,7 +221,7 @@ class WhatsAppService {
 
     async checkNumber(channelId, number) {
         try {
-            if (!sessionManager.isChannelConnected(channelId)) {
+            if (!(await sessionManager.waitUntilConnected(channelId))) {
                 throw new Error('CHANNEL_NOT_CONNECTED');
             }
 
@@ -323,10 +231,13 @@ class WhatsAppService {
             }
 
             const formattedNumber = this.formatWhatsAppNumber(number);
-            const [result] = await socket.onWhatsApp(formattedNumber);
+            const results = await this.withTimeout(
+                socket.onWhatsApp(formattedNumber), this.QUERY_TIMEOUT_MS, 'QUERY_TIMEOUT'
+            );
+            const result = results?.[0];
 
             return {
-                exists: result?.exists || false,
+                exists: Boolean(result?.exists),
                 jid: result?.jid || formattedNumber
             };
         } catch (error) {
@@ -356,8 +267,6 @@ class WhatsAppService {
         if (!cleanNumber.startsWith('55')) {
             cleanNumber = '55' + cleanNumber;
         }
-
-        logger.debug(`Formatando número: ${number} -> ${cleanNumber}@s.whatsapp.net`);
 
         return cleanNumber + '@s.whatsapp.net';
     }

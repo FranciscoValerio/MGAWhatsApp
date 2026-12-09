@@ -2,20 +2,42 @@ import {
     useMultiFileAuthState,
     DisconnectReason,
     makeWASocket,
-    fetchLatestBaileysVersion,
     makeCacheableSignalKeyStore,
     Browsers,
     isJidGroup,
     isJidBroadcast,
     isJidNewsletter
-} from '@whiskeysockets/baileys';
+} from 'baileys';
 import fs from 'fs';
 import path from 'path';
 import P from 'pino';
 import { logger } from '../utils/logger.js';
 
+// Diretório onde ficam as credenciais dos canais. Em cloud (Render etc.) aponte
+// DATA_DIR para um disco persistente, senão todo deploy/restart perde os pareamentos.
+export const CHANNELS_DIR = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.join('src', 'channels');
+
+// Permite fixar a versão do WhatsApp Web sem novo deploy de código (ex.: "2,3000,1057620564").
+// Sem a variável, usa a versão embutida no Baileys instalado.
+const WA_VERSION = (process.env.WA_VERSION || '')
+    .split(/[.,]/)
+    .map(n => parseInt(n, 10))
+    .filter(n => !Number.isNaN(n));
+
+const MAX_STORED_MESSAGES = 2000;
+const MAX_QR_CYCLES = 5;
+const RECONNECT_BASE_MS = 2000;
+const RECONNECT_MAX_MS = 60_000;
+const WATCHDOG_INTERVAL_MS = 60_000;
+const STUCK_THRESHOLD_MS = 2 * 60_000;
+const FAILED_RETRY_MS = 5 * 60_000;
+
+const TRANSITIONAL_STATUSES = new Set(['CONNECTING', 'RECONNECTING', 'RESTORING']);
+
 const baileysLogger = P({
-    level: 'warn',
+    level: process.env.BAILEYS_LOG_LEVEL || 'warn',
     transport: {
         target: 'pino-pretty',
         options: {
@@ -25,6 +47,8 @@ const baileysLogger = P({
         }
     }
 });
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 function withTimeout(promise, ms, label) {
     let timer;
@@ -39,10 +63,106 @@ class SessionManager {
         this.sessions = new Map();
         this.channels = new Map();
         this.messageStores = new Map();
-        this.qrPromises = new Map();
         this.connectingChannels = new Set();
-        this.repairingChannels = new Set();
         this.reconnectTimers = new Map();
+        this.pairedChannels = new Set();
+        this.qrCycles = new Map();
+        this.watchdogTimer = null;
+        this.shuttingDown = false;
+    }
+
+    channelPath(channelId) {
+        return path.join(CHANNELS_DIR, channelId);
+    }
+
+    authPath(channelId) {
+        return path.join(this.channelPath(channelId), 'auth_info');
+    }
+
+    updateChannel(channelId, patch) {
+        const current = this.channels.get(channelId);
+        if (!current) {
+            return;
+        }
+        this.channels.set(channelId, { ...current, ...patch, lastSeen: new Date() });
+    }
+
+    clearReconnectTimer(channelId) {
+        const timer = this.reconnectTimers.get(channelId);
+        if (timer) {
+            clearTimeout(timer);
+            this.reconnectTimers.delete(channelId);
+        }
+    }
+
+    /** Encerra o socket atual do canal sem deslogar o aparelho. */
+    async disposeSocket(channelId, reason) {
+        const session = this.sessions.get(channelId);
+        this.sessions.delete(channelId);
+        if (!session?.socket) {
+            return;
+        }
+        try {
+            session.socket.ev.removeAllListeners('connection.update');
+            session.socket.ev.removeAllListeners('messages.upsert');
+            session.socket.ev.removeAllListeners('messages.update');
+        } catch (error) {
+            logger.debug(`[${channelId}] Erro ao remover listeners: ${error.message}`);
+        }
+        try {
+            await withTimeout(session.socket.end(new Error(reason)), 5000, `end() ${channelId}`);
+        } catch (error) {
+            logger.debug(`[${channelId}] Erro/timeout ao fechar socket: ${error.message}`);
+        }
+    }
+
+    removeAuth(channelId) {
+        try {
+            fs.rmSync(this.authPath(channelId), { recursive: true, force: true });
+        } catch (error) {
+            logger.warn(`[${channelId}] Erro ao remover auth_info: ${error.message}`);
+        }
+        this.pairedChannels.delete(channelId);
+    }
+
+    /** Aguarda o QR Code ficar disponível (ou o canal conectar). */
+    async waitForQRCode(channelId, timeoutMs = 20_000) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const channel = this.channels.get(channelId);
+            if (!channel) {
+                return false;
+            }
+            if ((channel.status === 'QRCODE' && channel.url_qrcode) || channel.status === 'CONNECTED') {
+                return true;
+            }
+            await sleep(200);
+        }
+        logger.warn(`Timeout aguardando QR Code para ${channelId}`);
+        return false;
+    }
+
+    /**
+     * Retorna true se o canal está conectado. Se ele estiver no meio de uma
+     * reconexão (queda momentânea), aguarda alguns segundos antes de desistir,
+     * para que um envio não falhe só porque coincidiu com a reconexão.
+     */
+    async waitUntilConnected(channelId, timeoutMs = 15_000) {
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+            const channel = this.channels.get(channelId);
+            if (!channel) {
+                return false;
+            }
+            if (channel.status === 'CONNECTED') {
+                return true;
+            }
+            const recovering = TRANSITIONAL_STATUSES.has(channel.status) && this.pairedChannels.has(channelId);
+            if (!recovering || Date.now() >= deadline) {
+                return false;
+            }
+            await sleep(250);
+        }
     }
 
     async createChannel(channelId) {
@@ -51,101 +171,63 @@ class SessionManager {
                 throw new Error('Canal já existe');
             }
 
-            if (this.connectingChannels.has(channelId) || this.repairingChannels.has(channelId)) {
-                logger.warn(`Canal ${channelId} tinha trava residual (connectingChannels/repairingChannels) antes da criação - limpando`);
-                this.connectingChannels.delete(channelId);
-                this.repairingChannels.delete(channelId);
-            }
-
-            const channelPath = path.join('src', 'channels', channelId);
-            if (!fs.existsSync(channelPath)) {
-                fs.mkdirSync(channelPath, { recursive: true });
-            }
+            this.clearReconnectTimer(channelId);
+            fs.mkdirSync(this.channelPath(channelId), { recursive: true });
 
             this.channels.set(channelId, {
                 status: 'CREATED',
                 url_qrcode: null,
                 lastSeen: new Date()
             });
+            this.qrCycles.set(channelId, 0);
 
             logger.info(`Canal ${channelId} criado`);
 
-            let qrResolve, qrReject;
-            const qrPromise = new Promise((resolve, reject) => {
-                qrResolve = resolve;
-                qrReject = reject;
-            });
-            this.qrPromises.set(channelId, { resolve: qrResolve, reject: qrReject });
-
             await this.initializeSession(channelId, true);
+            await this.waitForQRCode(channelId);
 
-            try {
-                await Promise.race([
-                    qrPromise,
-                    new Promise((_, reject) =>
-                        setTimeout(() => reject(new Error('Timeout aguardando QR Code')), 15000)
-                    )
-                ]);
-            } catch (timeoutError) {
-                logger.warn(`Timeout aguardando QR Code para ${channelId}`);
-            } finally {
-                this.qrPromises.delete(channelId);
-            }
-
+            const channel = this.channels.get(channelId);
             return {
                 channelId,
-                status: this.channels.get(channelId).status,
-                url_qrcode: this.channels.get(channelId).url_qrcode
+                status: channel?.status,
+                url_qrcode: channel?.url_qrcode ?? null
             };
         } catch (error) {
             logger.error(`Erro ao criar canal ${channelId}:`, error.message);
-            this.qrPromises.delete(channelId);
+            await this.disposeSocket(channelId, 'falha na criação');
             this.channels.delete(channelId);
-            this.sessions.delete(channelId);
             throw error;
         }
     }
 
     async initializeSession(channelId, forceNew = false) {
+        if (this.connectingChannels.has(channelId)) {
+            logger.info(`Canal ${channelId} já está sendo inicializado`);
+            return;
+        }
+        this.connectingChannels.add(channelId);
+
         try {
-            if (this.connectingChannels.has(channelId)) {
-                logger.info(`Canal ${channelId} já está sendo inicializado`);
-                return;
-            }
-            this.connectingChannels.add(channelId);
+            this.clearReconnectTimer(channelId);
+            await this.disposeSocket(channelId, 'reinicialização');
 
-            const existingSession = this.sessions.get(channelId);
-            if (existingSession?.socket) {
-                try {
-                    existingSession.socket.ev.removeAllListeners();
-                } catch (error) {
-                    logger.debug(`Erro ao remover listeners da sessão anterior: ${error.message}`);
-                }
-                try {
-                    await withTimeout(existingSession.socket.end(), 5000, `end() sessão anterior ${channelId}`);
-                    await new Promise(resolve => setTimeout(resolve, 1000));
-                } catch (error) {
-                    logger.debug(`Erro/timeout ao fechar sessão anterior: ${error.message}`);
-                }
-            }
-            this.sessions.delete(channelId);
-
-            const channelPath = path.join('src', 'channels', channelId);
-            const authPath = path.join(channelPath, 'auth_info');
-
-            if (forceNew && fs.existsSync(authPath)) {
+            const authPath = this.authPath(channelId);
+            if (forceNew) {
                 logger.info(`Limpando autenticação do canal ${channelId}`);
-                fs.rmSync(authPath, { recursive: true, force: true });
-                await new Promise(resolve => setTimeout(resolve, 500));
+                this.removeAuth(channelId);
             }
 
-            const { state, saveCreds } = await withTimeout(useMultiFileAuthState(authPath), 8000, `useMultiFileAuthState ${channelId}`);
+            const { state, saveCreds } = await withTimeout(
+                useMultiFileAuthState(authPath), 15_000, `useMultiFileAuthState ${channelId}`
+            );
 
-            const hasValidAuth = state.creds?.me?.id;
-            logger.info(`Inicializando ${channelId} - Auth existente: ${hasValidAuth ? 'Sim' : 'Não'}`);
-
-            const { version } = await withTimeout(fetchLatestBaileysVersion(), 10000, `fetchLatestBaileysVersion ${channelId}`);
-            logger.info(`Usando WhatsApp Web versão: ${version.join('.')}`);
+            const paired = Boolean(state.creds?.me?.id);
+            if (paired) {
+                this.pairedChannels.add(channelId);
+            } else {
+                this.pairedChannels.delete(channelId);
+            }
+            logger.info(`Inicializando ${channelId} - Auth existente: ${paired ? 'Sim' : 'Não'}`);
 
             let msgStore = this.messageStores.get(channelId);
             if (!msgStore) {
@@ -153,77 +235,63 @@ class SessionManager {
                 this.messageStores.set(channelId, msgStore);
             }
 
-            const msgRetryCounterCache = new Map();
-            const userDevicesCache = new Map();
-
             const socket = makeWASocket({
-                version,
+                ...(WA_VERSION.length === 3 ? { version: WA_VERSION } : {}),
                 logger: baileysLogger,
                 auth: {
                     creds: state.creds,
                     keys: makeCacheableSignalKeyStore(state.keys, baileysLogger)
                 },
-                browser: Browsers.ubuntu('MGA WhatsApp API'),
-                printQRInTerminal: false,
-                markOnlineOnConnect: true,
+                browser: Browsers.ubuntu('Chrome'),
+                // Não marca o canal como "online": assim o celular do cliente continua
+                // recebendo as notificações normalmente.
+                markOnlineOnConnect: false,
                 syncFullHistory: false,
                 defaultQueryTimeoutMs: 60_000,
                 keepAliveIntervalMs: 25_000,
                 connectTimeoutMs: 60_000,
                 qrTimeout: 40_000,
-                retryRequestDelayMs: 250,
                 generateHighQualityLinkPreview: false,
-                msgRetryCounterCache,
-                userDevicesCache,
-                // A API só envia para contatos individuais. Mensagens de grupo/status/canal
-                // não são usadas e, quando falham ao descriptografar (participantes @lid),
-                // disparam um retry no Baileys que termina em "bad-request" não tratado.
+                // A API só envia para contatos individuais; grupo/status/canal são ignorados.
                 shouldIgnoreJid: (jid) =>
                     isJidGroup(jid) || isJidBroadcast(jid) || isJidNewsletter(jid),
-                getMessage: async (key) => {
-                    const stored = msgStore.get(key.id);
-                    if (stored?.message) {
-                        logger.info(`[${channelId}] getMessage: encontrada mensagem ${key.id}`);
-                        return stored.message;
-                    }
-                    logger.warn(`[${channelId}] getMessage: mensagem ${key.id} NÃO encontrada no store (${msgStore.size} msgs armazenadas)`);
-                    return { conversation: '' };
-                }
+                // Usado pelo Baileys para reenviar uma mensagem quando o destinatário
+                // não conseguiu descriptografar. Sem a original, não reenvia nada.
+                getMessage: async (key) => msgStore.get(key.id)?.message
             });
 
-            socket.ev.on('connection.update', async (update) => {
-                await this.handleConnectionUpdate(channelId, update);
-            });
+            // Registrado antes dos listeners: os handlers ignoram eventos de sockets antigos.
+            this.sessions.set(channelId, { socket, saveCreds });
+            const isCurrent = () => this.sessions.get(channelId)?.socket === socket;
 
             socket.ev.on('creds.update', saveCreds);
 
-            socket.ev.on('messages.upsert', ({ messages, type }) => {
+            socket.ev.on('connection.update', (update) => {
+                if (!isCurrent()) {
+                    return;
+                }
+                this.handleConnectionUpdate(channelId, socket, update).catch(err =>
+                    logger.error(`[${channelId}] Erro ao tratar connection.update: ${err.message}`)
+                );
+            });
+
+            socket.ev.on('messages.upsert', ({ messages }) => {
                 for (const msg of messages) {
-                    msgStore.set(msg.key.id, msg);
-                    if (msg.key.fromMe) {
-                        logger.info(`[${channelId}] Mensagem enviada armazenada no store: ${msg.key.id} (type: ${type})`);
-                    } else {
-                        logger.debug(`[${channelId}] Mensagem recebida de ${msg.key.remoteJid}`);
+                    if (msg.key?.fromMe) {
+                        this.storeMessage(channelId, msg);
                     }
                 }
             });
 
             socket.ev.on('messages.update', (updates) => {
                 for (const { key, update } of updates) {
-                    logger.info(`[${channelId}] Status atualizado: ${key.id} -> status: ${update.status}`);
-
-                    if (update.status === 0 || update.status === 'ERROR') {
-                        logger.warn(`[${channelId}] Mensagem ${key.id} com erro de entrega - possível sessão corrompida`);
-                        this.repairSession(channelId).catch(err =>
-                            logger.error(`[${channelId}] Falha no reparo automático: ${err.message}`)
-                        );
+                    if (update.status === 0) {
+                        logger.warn(`[${channelId}] Mensagem ${key.id} para ${key.remoteJid} retornou erro de entrega`);
                     }
                 }
             });
 
-            this.sessions.set(channelId, { socket, saveCreds });
             logger.info(`Sessão inicializada para canal ${channelId}`);
-
         } catch (error) {
             logger.error(`Erro ao inicializar sessão ${channelId}:`, error.message);
             throw error;
@@ -232,131 +300,119 @@ class SessionManager {
         }
     }
 
-    async handleConnectionUpdate(channelId, update) {
+    scheduleReconnect(channelId, delayMs) {
+        if (this.shuttingDown || !this.channels.has(channelId)) {
+            return;
+        }
+        this.clearReconnectTimer(channelId);
+        const timer = setTimeout(() => {
+            this.reconnectTimers.delete(channelId);
+            if (this.shuttingDown || !this.channels.has(channelId)) {
+                return;
+            }
+            this.initializeSession(channelId).catch(err => {
+                logger.error(`[${channelId}] Falha ao reconectar: ${err.message}`);
+                this.reconnectWithBackoff(channelId);
+            });
+        }, delayMs);
+        this.reconnectTimers.set(channelId, timer);
+    }
+
+    /** Reconexão com backoff exponencial, sem limite de tentativas. */
+    reconnectWithBackoff(channelId, minDelayMs = 0) {
+        const channel = this.channels.get(channelId);
+        if (!channel) {
+            return;
+        }
+        const attempts = (channel.reconnectAttempts || 0) + 1;
+        const backoff = Math.min(RECONNECT_BASE_MS * Math.pow(2, attempts - 1), RECONNECT_MAX_MS);
+        const delay = Math.max(backoff, minDelayMs) + Math.floor(Math.random() * 1000);
+
+        this.updateChannel(channelId, { status: 'RECONNECTING', reconnectAttempts: attempts });
+        logger.info(`[${channelId}] Reconectando em ${Math.round(delay / 1000)}s (tentativa ${attempts})`);
+        this.scheduleReconnect(channelId, delay);
+    }
+
+    async handleConnectionUpdate(channelId, socket, update) {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
+            this.updateChannel(channelId, { status: 'QRCODE', url_qrcode: qr });
             logger.info(`QR Code gerado para canal ${channelId}`);
-            await this.handleQRCode(channelId, qr);
         }
 
-        if (connection === 'close') {
-            const statusCode = lastDisconnect?.error?.output?.statusCode;
-            const errorMessage = lastDisconnect?.error?.message || '';
-            const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-
-            logger.info(`[${channelId}] Conexão fechada. Status: ${statusCode}, Msg: ${errorMessage}, Reconectar: ${shouldReconnect}`);
-
-            const isCryptoError = errorMessage.includes('Bad MAC')
-                || errorMessage.includes('decryption')
-                || errorMessage.includes('hmac')
-                || statusCode === DisconnectReason.badSession;
-
-            if (isCryptoError) {
-                logger.warn(`[${channelId}] Erro de criptografia detectado, iniciando reparo automático...`);
-                this.repairSession(channelId).catch(err =>
-                    logger.error(`[${channelId}] Falha no reparo por erro cripto: ${err.message}`)
-                );
-                return;
-            }
-
-            if (shouldReconnect) {
-                const channel = this.channels.get(channelId);
-                const attempts = (channel?.reconnectAttempts || 0) + 1;
-
-                if (attempts <= 5) {
-                    this.channels.set(channelId, {
-                        ...channel,
-                        status: 'RECONNECTING',
-                        lastSeen: new Date(),
-                        reconnectAttempts: attempts
-                    });
-
-                    const delay = Math.min(3000 * Math.pow(2, attempts - 1), 60000);
-                    const existingTimer = this.reconnectTimers.get(channelId);
-                    if (existingTimer) {
-                        clearTimeout(existingTimer);
-                    }
-                    const timer = setTimeout(() => {
-                        this.reconnectTimers.delete(channelId);
-                        if (!this.channels.has(channelId)) {
-                            return;
-                        }
-                        this.initializeSession(channelId).catch(err => {
-                            logger.error(`[${channelId}] Falha ao reconectar automaticamente: ${err.message}`);
-                            const current = this.channels.get(channelId);
-                            if (current) {
-                                this.channels.set(channelId, {
-                                    ...current,
-                                    status: 'FAILED',
-                                    lastSeen: new Date()
-                                });
-                            }
-                        });
-                    }, delay);
-                    this.reconnectTimers.set(channelId, timer);
-                } else {
-                    logger.error(`Canal ${channelId} atingiu limite de reconexões`);
-                    this.channels.set(channelId, {
-                        ...channel,
-                        status: 'FAILED',
-                        lastSeen: new Date(),
-                        reconnectAttempts: 0
-                    });
-                }
-            } else {
-                this.channels.set(channelId, {
-                    ...this.channels.get(channelId),
-                    status: 'LOGGED_OUT',
-                    lastSeen: new Date()
-                });
-                this.sessions.delete(channelId);
+        if (connection === 'connecting') {
+            const channel = this.channels.get(channelId);
+            // Mantém RECONNECTING/RESTORING visível até abrir; só troca os estados iniciais.
+            if (channel && !TRANSITIONAL_STATUSES.has(channel.status)) {
+                this.updateChannel(channelId, { status: 'CONNECTING' });
             }
         }
 
         if (connection === 'open') {
-            logger.info(`✅ Canal ${channelId} conectado com sucesso!`);
-            this.channels.set(channelId, {
-                ...this.channels.get(channelId),
+            logger.info(`✅ Canal ${channelId} conectado com sucesso! (${socket.user?.id})`);
+            this.pairedChannels.add(channelId);
+            this.qrCycles.delete(channelId);
+            this.updateChannel(channelId, {
                 status: 'CONNECTED',
                 url_qrcode: null,
-                lastSeen: new Date(),
                 reconnectAttempts: 0
             });
-
-            const socket = this.getSocket(channelId);
-            if (socket) {
-                try {
-                    await socket.sendPresenceUpdate('available');
-                    logger.info(`[${channelId}] Presença 'available' enviada`);
-                } catch (err) {
-                    logger.warn(`[${channelId}] Erro ao enviar presença: ${err.message}`);
-                }
-            }
         }
 
-        if (connection === 'connecting') {
-            this.channels.set(channelId, {
-                ...this.channels.get(channelId),
-                status: 'CONNECTING',
-                lastSeen: new Date()
-            });
+        if (connection === 'close') {
+            await this.handleClose(channelId, socket, lastDisconnect);
         }
     }
 
-    async handleQRCode(channelId, qr) {
-        this.channels.set(channelId, {
-            ...this.channels.get(channelId),
-            status: 'QRCODE',
-            url_qrcode: qr,
-            lastSeen: new Date()
-        });
-        logger.info(`✅ QR Code pronto para canal ${channelId}`);
+    async handleClose(channelId, socket, lastDisconnect) {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const errorMessage = lastDisconnect?.error?.message || '';
+        const paired = Boolean(socket.authState?.creds?.me?.id) || this.pairedChannels.has(channelId);
 
-        const qrPromise = this.qrPromises.get(channelId);
-        if (qrPromise) {
-            qrPromise.resolve();
+        logger.info(`[${channelId}] Conexão fechada. Status: ${statusCode}, Msg: ${errorMessage}, Pareado: ${paired}`);
+
+        this.sessions.delete(channelId);
+
+        if (this.shuttingDown || !this.channels.has(channelId)) {
+            return;
         }
+
+        // Aparelho desconectado pelo celular (401) ou conta bloqueada (403):
+        // as credenciais não servem mais, é preciso ler um novo QR Code.
+        if (statusCode === DisconnectReason.loggedOut || statusCode === DisconnectReason.forbidden) {
+            logger.warn(`[${channelId}] Sessão encerrada pelo WhatsApp (${statusCode}). Necessário novo QR Code.`);
+            this.removeAuth(channelId);
+            this.updateChannel(channelId, { status: 'LOGGED_OUT', url_qrcode: null, reconnectAttempts: 0 });
+            return;
+        }
+
+        // 515: o WhatsApp pede reinício logo após a leitura do QR Code. Precisa
+        // reconectar imediatamente, senão o celular mostra "não foi possível conectar".
+        if (statusCode === DisconnectReason.restartRequired) {
+            this.updateChannel(channelId, { status: 'RECONNECTING', url_qrcode: null });
+            this.scheduleReconnect(channelId, 500);
+            return;
+        }
+
+        if (!paired) {
+            // Ainda aguardando leitura do QR: os QR Codes do ciclo expiraram.
+            const cycles = (this.qrCycles.get(channelId) || 0) + 1;
+            this.qrCycles.set(channelId, cycles);
+            if (cycles >= MAX_QR_CYCLES) {
+                logger.warn(`[${channelId}] QR Code não foi lido após ${cycles} ciclos. Aguardando nova solicitação de QR Code.`);
+                this.updateChannel(channelId, { status: 'FAILED', url_qrcode: null });
+                return;
+            }
+            this.updateChannel(channelId, { url_qrcode: null });
+            this.scheduleReconnect(channelId, 1000);
+            return;
+        }
+
+        // 440: outra instância abriu a mesma sessão. Espera mais para não ficar
+        // derrubando a outra conexão em loop.
+        const minDelay = statusCode === DisconnectReason.connectionReplaced ? 60_000 : 0;
+        this.reconnectWithBackoff(channelId, minDelay);
     }
 
     getChannelStatus(channelId) {
@@ -375,8 +431,13 @@ class SessionManager {
 
     storeMessage(channelId, msg) {
         const store = this.messageStores.get(channelId);
-        if (store && msg?.key?.id) {
-            store.set(msg.key.id, msg);
+        if (!store || !msg?.key?.id || !msg.message) {
+            return;
+        }
+        store.delete(msg.key.id);
+        store.set(msg.key.id, msg);
+        while (store.size > MAX_STORED_MESSAGES) {
+            store.delete(store.keys().next().value);
         }
     }
 
@@ -393,63 +454,42 @@ class SessionManager {
         return channels;
     }
 
+    clearChannelState(channelId) {
+        this.clearReconnectTimer(channelId);
+        this.sessions.delete(channelId);
+        this.channels.delete(channelId);
+        this.messageStores.delete(channelId);
+        this.connectingChannels.delete(channelId);
+        this.pairedChannels.delete(channelId);
+        this.qrCycles.delete(channelId);
+    }
+
+    /** Remove o canal: desloga o aparelho no WhatsApp e apaga as credenciais. */
     async closeChannel(channelId) {
-        const timer = this.reconnectTimers.get(channelId);
-        if (timer) {
-            clearTimeout(timer);
-            this.reconnectTimers.delete(channelId);
-        }
+        this.clearReconnectTimer(channelId);
+        const session = this.sessions.get(channelId);
 
         try {
-            const session = this.sessions.get(channelId);
             if (session?.socket) {
                 try {
-                    session.socket.ev.removeAllListeners();
+                    session.socket.ev.removeAllListeners('connection.update');
                 } catch (listenerError) {
                     logger.debug(`Erro ao remover listeners do socket ${channelId}: ${listenerError.message}`);
                 }
                 try {
-                    await Promise.race([
-                        session.socket.logout(),
-                        new Promise((_, reject) =>
-                            setTimeout(() => reject(new Error('Timeout ao fazer logout')), 8000)
-                        )
-                    ]);
+                    await withTimeout(session.socket.logout(), 8000, `logout ${channelId}`);
                 } catch (logoutError) {
                     logger.warn(`Logout falhou/expirou para ${channelId}, forçando fechamento: ${logoutError.message}`);
-                    try {
-                        session.socket.end(new Error('Fechamento forçado'));
-                    } catch (endError) {
-                        logger.debug(`Erro ao forçar fechamento do socket ${channelId}: ${endError.message}`);
-                    }
+                    await this.disposeSocket(channelId, 'fechamento forçado');
                 }
             }
         } finally {
-            this.sessions.delete(channelId);
-            this.channels.delete(channelId);
-            this.messageStores.delete(channelId);
-            this.connectingChannels.delete(channelId);
-            this.repairingChannels.delete(channelId);
-
-            const qrPromise = this.qrPromises.get(channelId);
-            if (qrPromise) {
-                try {
-                    qrPromise.reject(new Error('Canal removido'));
-                } catch (_) {
-                    // promise já resolvida/rejeitada anteriormente
-                }
-            }
-            this.qrPromises.delete(channelId);
-
+            this.clearChannelState(channelId);
             try {
-                const authPath = path.join('src', 'channels', channelId, 'auth_info');
-                if (fs.existsSync(authPath)) {
-                    fs.rmSync(authPath, { recursive: true, force: true });
-                }
+                fs.rmSync(this.channelPath(channelId), { recursive: true, force: true });
             } catch (fsError) {
-                logger.warn(`Erro ao remover auth_info do canal ${channelId}: ${fsError.message}`);
+                logger.warn(`Erro ao remover dados do canal ${channelId}: ${fsError.message}`);
             }
-
             logger.info(`Canal ${channelId} fechado`);
         }
     }
@@ -458,48 +498,13 @@ class SessionManager {
         return this.channels.has(channelId)
             || this.sessions.has(channelId)
             || this.connectingChannels.has(channelId)
-            || this.repairingChannels.has(channelId)
-            || this.reconnectTimers.has(channelId)
-            || this.qrPromises.has(channelId);
+            || this.reconnectTimers.has(channelId);
     }
 
     async forceCleanup(channelId) {
-        const timer = this.reconnectTimers.get(channelId);
-        if (timer) {
-            clearTimeout(timer);
-            this.reconnectTimers.delete(channelId);
-        }
-
-        const session = this.sessions.get(channelId);
-        if (session?.socket) {
-            try {
-                session.socket.ev.removeAllListeners();
-            } catch (err) {
-                logger.debug(`[${channelId}] Erro ao remover listeners no forceCleanup: ${err.message}`);
-            }
-            try {
-                await withTimeout(session.socket.end(new Error('forceCleanup')), 3000, `end() forceCleanup ${channelId}`);
-            } catch (err) {
-                logger.debug(`[${channelId}] Erro/timeout ao encerrar socket no forceCleanup: ${err.message}`);
-            }
-        }
-
-        this.sessions.delete(channelId);
-        this.channels.delete(channelId);
-        this.messageStores.delete(channelId);
-        this.connectingChannels.delete(channelId);
-        this.repairingChannels.delete(channelId);
-
-        const qrPromise = this.qrPromises.get(channelId);
-        if (qrPromise) {
-            try {
-                qrPromise.reject(new Error('Canal removido (forceCleanup)'));
-            } catch (_) {
-                // promise já resolvida/rejeitada anteriormente
-            }
-        }
-        this.qrPromises.delete(channelId);
-
+        this.clearReconnectTimer(channelId);
+        await this.disposeSocket(channelId, 'forceCleanup');
+        this.clearChannelState(channelId);
         logger.warn(`[${channelId}] forceCleanup executado (limpeza total de estado residual em memória)`);
     }
 
@@ -507,33 +512,29 @@ class SessionManager {
         try {
             logger.info(`Regenerando QR Code para canal ${channelId}`);
 
-            const session = this.sessions.get(channelId);
-            if (session?.socket) {
-                try {
-                    session.socket.ev.removeAllListeners();
-                } catch (error) {
-                    logger.debug(`Erro ao remover listeners: ${error.message}`);
-                }
-                try {
-                    await withTimeout(session.socket.end(), 5000, `end() regenerateQRCode ${channelId}`);
-                } catch (error) {
-                    logger.debug(`Erro/timeout ao fechar socket: ${error.message}`);
-                }
-            }
-            this.sessions.delete(channelId);
+            this.clearReconnectTimer(channelId);
+            this.qrCycles.set(channelId, 0);
+            // Zera o QR anterior para nunca devolver um código já expirado.
+            this.updateChannel(channelId, { status: 'CONNECTING', url_qrcode: null, reconnectAttempts: 0 });
 
-            await new Promise(resolve => setTimeout(resolve, 1000));
             await this.initializeSession(channelId, true);
+            await this.waitForQRCode(channelId);
 
+            const channel = this.channels.get(channelId);
             return {
                 channelId,
-                status: this.channels.get(channelId)?.status,
-                url_qrcode: this.channels.get(channelId)?.url_qrcode
+                status: channel?.status,
+                url_qrcode: channel?.url_qrcode ?? null
             };
         } catch (error) {
-            logger.error(`Erro ao regenerar QR Code ${channelId}:`, error);
+            logger.error(`Erro ao regenerar QR Code ${channelId}:`, error.message);
             throw error;
         }
+    }
+
+    isSocketOpen(channelId) {
+        const socket = this.getSocket(channelId);
+        return Boolean(socket?.ws?.isOpen);
     }
 
     async testConnection(channelId) {
@@ -543,8 +544,12 @@ class SessionManager {
                 return { healthy: false, reason: 'Socket não encontrado' };
             }
 
-            if (!socket.ws || socket.ws.readyState !== 1) {
+            if (!socket.ws?.isOpen) {
                 return { healthy: false, reason: 'WebSocket não está aberto' };
+            }
+
+            if (!this.isChannelConnected(channelId)) {
+                return { healthy: false, reason: 'Canal não está autenticado' };
             }
 
             return { healthy: true, reason: 'Conexão OK' };
@@ -553,61 +558,54 @@ class SessionManager {
         }
     }
 
-    async repairSession(channelId) {
-        if (this.repairingChannels.has(channelId)) {
+    /** Força uma reconexão mantendo as credenciais (não exige novo QR Code). */
+    forceReconnect(channelId, reason) {
+        if (!this.channels.has(channelId) || this.connectingChannels.has(channelId) || this.reconnectTimers.has(channelId)) {
             return;
         }
+        logger.warn(`[${channelId}] Forçando reconexão: ${reason}`);
+        this.updateChannel(channelId, { status: 'RECONNECTING' });
+        this.scheduleReconnect(channelId, 0);
+    }
 
-        try {
-            this.repairingChannels.add(channelId);
-            logger.info(`[${channelId}] Iniciando reparo de sessão (limpeza de chaves cripto)...`);
-
-            const authPath = path.join('src', 'channels', channelId, 'auth_info');
-            if (!fs.existsSync(authPath)) {
-                logger.warn(`[${channelId}] Pasta auth_info não encontrada, cancelando reparo`);
-                return;
+    /**
+     * Verificação periódica: recupera canais pareados que ficaram presos
+     * (socket morto com status CONNECTED, reconexão que não progrediu etc.).
+     */
+    runWatchdog() {
+        for (const [channelId, channel] of this.channels.entries()) {
+            if (!this.pairedChannels.has(channelId)
+                || this.connectingChannels.has(channelId)
+                || this.reconnectTimers.has(channelId)) {
+                continue;
             }
 
-            const session = this.sessions.get(channelId);
-            if (session?.socket) {
-                try {
-                    session.socket.ev.removeAllListeners();
-                } catch (err) {
-                    logger.debug(`[${channelId}] Erro ao remover listeners para reparo: ${err.message}`);
+            const idleMs = Date.now() - new Date(channel.lastSeen).getTime();
+
+            if (channel.status === 'CONNECTED') {
+                if (!this.isSocketOpen(channelId)) {
+                    this.forceReconnect(channelId, 'status CONNECTED com WebSocket fechado');
                 }
-                try {
-                    await withTimeout(session.socket.end(), 5000, `end() reparo ${channelId}`);
-                } catch (err) {
-                    logger.debug(`[${channelId}] Erro/timeout ao fechar socket para reparo: ${err.message}`);
-                }
+            } else if (TRANSITIONAL_STATUSES.has(channel.status) && idleMs > STUCK_THRESHOLD_MS) {
+                this.forceReconnect(channelId, `preso em ${channel.status} há ${Math.round(idleMs / 1000)}s`);
+            } else if (channel.status === 'FAILED' && idleMs > FAILED_RETRY_MS) {
+                this.forceReconnect(channelId, 'nova tentativa após falha');
             }
-            this.sessions.delete(channelId);
-
-            const files = fs.readdirSync(authPath);
-            let cleaned = 0;
-            for (const file of files) {
-                if (file.startsWith('sender-key-') || file.startsWith('session-') || file.startsWith('pre-key-')) {
-                    fs.unlinkSync(path.join(authPath, file));
-                    cleaned++;
-                }
-            }
-            logger.info(`[${channelId}] ${cleaned} arquivo(s) de chaves cripto removidos (auth principal mantida)`);
-
-            await new Promise(resolve => setTimeout(resolve, 1000));
-
-            this.channels.set(channelId, {
-                ...this.channels.get(channelId),
-                status: 'REPAIRING',
-                lastSeen: new Date()
-            });
-
-            await this.initializeSession(channelId, false);
-            logger.info(`[${channelId}] Reparo de sessão concluído`);
-        } catch (error) {
-            logger.error(`[${channelId}] Erro no reparo de sessão: ${error.message}`);
-        } finally {
-            this.repairingChannels.delete(channelId);
         }
+    }
+
+    startWatchdog() {
+        if (this.watchdogTimer) {
+            return;
+        }
+        this.watchdogTimer = setInterval(() => {
+            try {
+                this.runWatchdog();
+            } catch (error) {
+                logger.error(`Erro no watchdog: ${error.message}`);
+            }
+        }, WATCHDOG_INTERVAL_MS);
+        this.watchdogTimer.unref();
     }
 
     async restoreSession(channelId) {
@@ -617,8 +615,7 @@ class SessionManager {
                 return;
             }
 
-            const channelPath = path.join('src', 'channels', channelId);
-            if (!fs.existsSync(channelPath)) {
+            if (!fs.existsSync(this.channelPath(channelId))) {
                 throw new Error('Canal não encontrado');
             }
 
@@ -628,7 +625,12 @@ class SessionManager {
                 lastSeen: new Date()
             });
 
-            await this.initializeSession(channelId, false);
+            try {
+                await this.initializeSession(channelId, false);
+            } catch (error) {
+                // Falha momentânea (rede, disco): continua tentando em segundo plano.
+                this.reconnectWithBackoff(channelId);
+            }
 
             return {
                 channelId,
@@ -638,6 +640,21 @@ class SessionManager {
             logger.error(`Erro ao restaurar sessão ${channelId}:`, error.message);
             throw error;
         }
+    }
+
+    /** Fecha todos os sockets sem deslogar, para o processo encerrar limpo. */
+    async shutdown() {
+        this.shuttingDown = true;
+        if (this.watchdogTimer) {
+            clearInterval(this.watchdogTimer);
+            this.watchdogTimer = null;
+        }
+        for (const channelId of [...this.reconnectTimers.keys()]) {
+            this.clearReconnectTimer(channelId);
+        }
+        await Promise.allSettled(
+            [...this.sessions.keys()].map(channelId => this.disposeSocket(channelId, 'shutdown'))
+        );
     }
 }
 

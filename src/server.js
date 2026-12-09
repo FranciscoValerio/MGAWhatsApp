@@ -1,6 +1,6 @@
 import app from './app.js';
 import { logger } from './utils/logger.js';
-import sessionManager from './sessions/manager.js';
+import sessionManager, { CHANNELS_DIR } from './sessions/manager.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -9,7 +9,7 @@ const HOST = process.env.HOST || '0.0.0.0';// para funcionar em cloud (Render, R
 
 function createRequiredDirectories() {
     const directories = [
-        path.join('src', 'channels'),
+        CHANNELS_DIR,
         path.join('logs')
     ];
 
@@ -22,7 +22,7 @@ function createRequiredDirectories() {
 }
 
 async function restoreExistingSessions() {
-    const channelsDir = path.join('src', 'channels');
+    const channelsDir = CHANNELS_DIR;
 
     if (!fs.existsSync(channelsDir)) {
         return;
@@ -58,15 +58,16 @@ function setupGracefulShutdown(server) {
     const shutdown = (signal) => {
         logger.info(`Recebido sinal ${signal}, iniciando shutdown graceful...`);
 
-        server.close(() => {
-            logger.info('Servidor HTTP fechado');
+        server.close(() => logger.info('Servidor HTTP fechado'));
 
-            // Aqui você pode adicionar limpeza adicional se necessário
-            // Por exemplo, fechar conexões de banco de dados, fechar sessões do WhatsApp, etc.
-
-            logger.info('Shutdown completo');
-            process.exit(0);
-        });
+        // Fecha os sockets do WhatsApp sem deslogar: as credenciais ficam em disco
+        // e os canais reconectam sozinhos na próxima subida.
+        sessionManager.shutdown()
+            .catch(err => logger.error(`Erro ao encerrar sessões: ${err.message}`))
+            .finally(() => {
+                logger.info('Shutdown completo');
+                process.exit(0);
+            });
 
         setTimeout(() => {
             logger.error('Forçando fechamento do servidor após timeout');
@@ -78,39 +79,30 @@ function setupGracefulShutdown(server) {
     process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-process.on('uncaughtException', (error) => {
-    logger.error('Exceção não capturada:', error);
-    process.exit(1);
-});
-
-process.on('unhandledRejection', (reason, promise) => {
+// Um erro isolado (de um canal ou de uma requisição) não pode derrubar o processo:
+// isso desconectaria todos os clientes ao mesmo tempo.
+process.on('unhandledRejection', (reason) => {
     logger.error('Promise rejeitada não tratada:', {
-        reason: reason?.message || reason,
-        stack: reason?.stack,
-        promise: promise?.constructor?.name || 'Promise'
+        reason: reason?.message || String(reason),
+        stack: reason?.stack
     });
-    logger.warn('Servidor continuará executando, mas verifique o erro acima');
 });
 
 process.on('uncaughtException', (error) => {
     logger.error('Exceção não capturada:', {
-        message: error.message,
-        stack: error.stack
+        message: error?.message,
+        stack: error?.stack
     });
-    logger.error('Encerrando processo devido a exceção não capturada');
-    process.exit(1);
 });
 
 async function startServer() {
     try {
         createRequiredDirectories();
 
-        await restoreExistingSessions();
-
         const server = app.listen(PORT, HOST, () => {
             logger.info(`🚀 Servidor MGA WhatsApp API iniciado`);
             logger.info(`📡 Servidor rodando em http://${HOST}:${PORT}`);
-            logger.info(`📁 Diretório de canais: src/channels/`);
+            logger.info(`📁 Diretório de canais: ${CHANNELS_DIR}`);
             logger.info(`📋 Logs salvos em: logs/`);
             logger.info(`🕒 Inicializado em: ${new Date().toISOString()}`);
             logger.info('---');
@@ -128,6 +120,12 @@ async function startServer() {
 
         setupGracefulShutdown(server);
 
+        // Restaura as sessões depois que a porta já está aberta: o health check da
+        // hospedagem não fica esperando e um canal lento não atrasa os demais.
+        restoreExistingSessions()
+            .catch(err => logger.error(`Erro ao restaurar sessões: ${err.message}`))
+            .finally(() => sessionManager.startWatchdog());
+
         server.timeout = 300000; // 5 minutos
         server.keepAliveTimeout = 65000; // 65 segundos
         server.headersTimeout = 66000; // 66 segundos
@@ -142,8 +140,8 @@ async function startServer() {
 const nodeVersion = process.version;
 const majorVersion = parseInt(nodeVersion.slice(1).split('.')[0]);
 
-if (majorVersion < 18) {
-    logger.error(`Node.js ${nodeVersion} não é suportado. Versão mínima: 18.0.0`);
+if (majorVersion < 20) {
+    logger.error(`Node.js ${nodeVersion} não é suportado. Versão mínima: 20.0.0`);
     process.exit(1);
 }
 

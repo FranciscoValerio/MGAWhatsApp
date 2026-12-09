@@ -14,7 +14,7 @@ API REST para WhatsApp usando [Baileys](https://github.com/WhiskeySockets/Bailey
 
 ## Requisitos
 
-- Node.js 18+
+- Node.js 20+
 - npm ou yarn
 
 ## Instalação
@@ -196,7 +196,8 @@ GET /health
 | `CONNECTED` | Conectado e pronto para uso |
 | `RECONNECTING` | Reconectando após desconexão |
 | `LOGGED_OUT` | Deslogado (requer novo QR Code) |
-| `FAILED` | Falha após múltiplas tentativas |
+| `RESTORING` | Restaurando sessão salva após reinício do servidor |
+| `FAILED` | QR Code não foi lido a tempo (solicite um novo QR Code) |
 
 ---
 
@@ -231,6 +232,20 @@ Exemplos válidos:
 | `PORT` | `3000` | Porta do servidor |
 | `HOST` | `localhost` | Host do servidor |
 | `NODE_ENV` | `development` | Ambiente de execução |
+| `API_KEY` | — | Chave exigida no header `x-api-key` |
+| `DATA_DIR` | `src/channels` | Pasta onde ficam as credenciais dos canais |
+| `WA_VERSION` | versão do Baileys | Fixa a versão do WhatsApp Web (ex.: `2,3000,1057620564`) |
+
+### Hospedagem (Render e similares)
+
+As credenciais de cada canal ficam em disco. Em hospedagens com disco efêmero, todo
+deploy ou reinício apaga os pareamentos e os clientes precisam ler o QR Code de novo.
+Para evitar isso:
+
+1. Anexe um **disco persistente** ao serviço (ex.: montado em `/var/data`).
+2. Defina `DATA_DIR=/var/data/channels`.
+3. Use um plano que não hiberne o serviço por inatividade e mantenha **uma única instância**
+   (duas instâncias com as mesmas credenciais derrubam uma à outra).
 
 ---
 

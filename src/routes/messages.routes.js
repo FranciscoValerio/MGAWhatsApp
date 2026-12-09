@@ -39,7 +39,7 @@ router.post('/text', async (req, res) => {
             });
         }
 
-        if (!sessionManager.isChannelConnected(channelId)) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
             return res.status(400).json({
                 success: false,
                 error: 'CHANNEL_NOT_CONNECTED',
@@ -123,7 +123,7 @@ router.post('/document', async (req, res) => {
             });
         }
 
-        if (!sessionManager.isChannelConnected(channelId)) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
             return res.status(400).json({
                 success: false,
                 error: 'CHANNEL_NOT_CONNECTED',
@@ -198,7 +198,7 @@ router.post('/image', async (req, res) => {
             });
         }
 
-        if (!sessionManager.isChannelConnected(channelId)) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
             return res.status(400).json({
                 success: false,
                 error: 'CHANNEL_NOT_CONNECTED',
@@ -256,7 +256,7 @@ router.post('/image-base64', async (req, res) => {
             });
         }
 
-        if (!sessionManager.isChannelConnected(channelId)) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
             return res.status(400).json({
                 success: false,
                 error: 'CHANNEL_NOT_CONNECTED',
@@ -321,7 +321,7 @@ router.post('/document-base64', async (req, res) => {
             });
         }
 
-        if (!sessionManager.isChannelConnected(channelId)) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
             return res.status(400).json({
                 success: false,
                 error: 'CHANNEL_NOT_CONNECTED',
@@ -378,7 +378,7 @@ router.post('/check-number', async (req, res) => {
             });
         }
 
-        if (!sessionManager.isChannelConnected(channelId)) {
+        if (!(await sessionManager.waitUntilConnected(channelId))) {
             return res.status(400).json({
                 success: false,
                 error: 'CHANNEL_NOT_CONNECTED',
