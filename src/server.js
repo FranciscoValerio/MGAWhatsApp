@@ -1,6 +1,6 @@
 import app from './app.js';
 import { logger } from './utils/logger.js';
-import sessionManager, { CHANNELS_DIR } from './sessions/manager.js';
+import sessionManager, { CHANNELS_DIR, REMOVED_PREFIX } from './sessions/manager.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -29,8 +29,10 @@ async function restoreExistingSessions() {
     }
 
     const channels = fs.readdirSync(channelsDir, { withFileTypes: true })
-        .filter(dirent => dirent.isDirectory())
+        .filter(dirent => dirent.isDirectory() && !dirent.name.startsWith(REMOVED_PREFIX))
         .map(dirent => dirent.name);
+
+    sessionManager.purgeRemovedChannels();
 
     if (channels.length === 0) {
         logger.info('Nenhuma sessão anterior encontrada para restaurar');

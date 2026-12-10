@@ -15,7 +15,10 @@ import { logger } from '../utils/logger.js';
 
 // Diretório onde ficam as credenciais dos canais. Em cloud (Render etc.) aponte
 // DATA_DIR para um disco persistente, senão todo deploy/restart perde os pareamentos.
-export const CHANNELS_DIR = process.env.DATA_DIR
+/** Prefixo das pastas de canais fechados que aguardam exclusão em segundo plano. */
+export const REMOVED_PREFIX = '.removido-';
+
+export const CHANNELS_DIR =process.env.DATA_DIR
     ? path.resolve(process.env.DATA_DIR)
     : path.join('src', 'channels');
 
@@ -486,13 +489,39 @@ class SessionManager {
         } finally {
             this.clearChannelState(channelId);
             try {
-                // Assíncrono: um canal pareado tem milhares de arquivos e apagar de forma
-                // síncrona trava a API por segundos, derrubando a conexão dos outros canais.
-                await fs.promises.rm(this.channelPath(channelId), { recursive: true, force: true });
+                // Um canal pareado tem milhares de arquivos: apagar de forma síncrona trava a
+                // API (derrubando os outros canais) e esperar a exclusão segura a resposta por
+                // dezenas de segundos. Por isso a pasta é renomeada e apagada em segundo plano.
+                const removedPath = path.join(CHANNELS_DIR, `${REMOVED_PREFIX}${channelId}-${Date.now()}`);
+                await fs.promises.rename(this.channelPath(channelId), removedPath);
+                this.removeInBackground(removedPath);
             } catch (fsError) {
-                logger.warn(`Erro ao remover dados do canal ${channelId}: ${fsError.message}`);
+                if (fsError.code !== 'ENOENT') {
+                    logger.warn(`Erro ao mover dados do canal ${channelId}: ${fsError.message}`);
+                    this.removeInBackground(this.channelPath(channelId));
+                }
             }
             logger.info(`Canal ${channelId} fechado`);
+        }
+    }
+
+    removeInBackground(dirPath) {
+        fs.promises.rm(dirPath, { recursive: true, force: true })
+            .catch(error => logger.warn(`Erro ao apagar ${path.basename(dirPath)}: ${error.message}`));
+    }
+
+    /** Apaga pastas de canais fechados cuja exclusão foi interrompida por um reinício. */
+    purgeRemovedChannels() {
+        try {
+            for (const dirent of fs.readdirSync(CHANNELS_DIR, { withFileTypes: true })) {
+                if (dirent.isDirectory() && dirent.name.startsWith(REMOVED_PREFIX)) {
+                    this.removeInBackground(path.join(CHANNELS_DIR, dirent.name));
+                }
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT') {
+                logger.warn(`Erro ao limpar canais removidos: ${error.message}`);
+            }
         }
     }
 
