@@ -486,7 +486,9 @@ class SessionManager {
         } finally {
             this.clearChannelState(channelId);
             try {
-                fs.rmSync(this.channelPath(channelId), { recursive: true, force: true });
+                // Assíncrono: um canal pareado tem milhares de arquivos e apagar de forma
+                // síncrona trava a API por segundos, derrubando a conexão dos outros canais.
+                await fs.promises.rm(this.channelPath(channelId), { recursive: true, force: true });
             } catch (fsError) {
                 logger.warn(`Erro ao remover dados do canal ${channelId}: ${fsError.message}`);
             }
