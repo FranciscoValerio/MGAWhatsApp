@@ -38,6 +38,11 @@ app.use((req, res, next) => {
 });
 
 app.use((req, res, next) => {
+    // O health check da hospedagem chama /health a cada poucos segundos: não polui o log.
+    if (req.path === '/health') {
+        return next();
+    }
+
     const start = Date.now();
 
     const originalEnd = res.end;
