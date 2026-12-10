@@ -238,12 +238,22 @@ class SessionManager {
                 this.messageStores.set(channelId, msgStore);
             }
 
+            // Depois que o canal é fechado a pasta de credenciais deixa de existir. O Baileys
+            // ainda processa por um tempo a fila de mensagens já recebidas; sem esta guarda,
+            // cada item ficava tentando gravar na pasta apagada (10 tentativas, ~27 s por item).
+            const authGuard = { closed: false };
+            const guardedKeys = {
+                get: (type, ids) => (authGuard.closed ? {} : state.keys.get(type, ids)),
+                set: (data) => (authGuard.closed ? undefined : state.keys.set(data))
+            };
+            const guardedSaveCreds = () => (authGuard.closed ? undefined : saveCreds());
+
             const socket = makeWASocket({
                 ...(WA_VERSION.length === 3 ? { version: WA_VERSION } : {}),
                 logger: baileysLogger,
                 auth: {
                     creds: state.creds,
-                    keys: makeCacheableSignalKeyStore(state.keys, baileysLogger)
+                    keys: makeCacheableSignalKeyStore(guardedKeys, baileysLogger)
                 },
                 browser: Browsers.ubuntu('Chrome'),
                 // Não marca o canal como "online": assim o celular do cliente continua
@@ -264,10 +274,10 @@ class SessionManager {
             });
 
             // Registrado antes dos listeners: os handlers ignoram eventos de sockets antigos.
-            this.sessions.set(channelId, { socket, saveCreds });
+            this.sessions.set(channelId, { socket, saveCreds: guardedSaveCreds, authGuard });
             const isCurrent = () => this.sessions.get(channelId)?.socket === socket;
 
-            socket.ev.on('creds.update', saveCreds);
+            socket.ev.on('creds.update', guardedSaveCreds);
 
             socket.ev.on('connection.update', (update) => {
                 if (!isCurrent()) {
@@ -487,6 +497,16 @@ class SessionManager {
                 }
             }
         } finally {
+            if (session?.authGuard) {
+                session.authGuard.closed = true;
+            }
+            if (session?.socket) {
+                try {
+                    session.socket.end(new Error('canal fechado'));
+                } catch (endError) {
+                    logger.debug(`Erro ao encerrar socket ${channelId}: ${endError.message}`);
+                }
+            }
             this.clearChannelState(channelId);
             try {
                 // Um canal pareado tem milhares de arquivos: apagar de forma síncrona trava a
